@@ -1,0 +1,323 @@
+@import '@fontsource/lexend/400.css';
+@import '@fontsource/lexend/500.css';
+@import '@fontsource/lexend/600.css';
+@import '@fontsource/lexend/700.css';
+@import '@fontsource/playfair-display/400.css';
+@import '@fontsource/playfair-display/600.css';
+@import '@fontsource/playfair-display/700.css';
+
+@import 'tailwindcss' source(none);
+@import '../../vendor/livewire/flux/dist/flux.css';
+
+@source "../views";
+@source '../../vendor/laravel/framework/src/Illuminate/Pagination/resources/views/*.blade.php';
+@source '../../vendor/livewire/flux-pro/stubs/**/*.blade.php';
+@source '../../vendor/livewire/flux/stubs/**/*.blade.php';
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+    --font-sans: 'Lexend', ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';
+
+    --color-brand: #9b0000;
+    --color-brand-hover: #7a0000;
+    --color-brand-subtle: #9c2121;
+    --color-brand-dark: #f89696;
+    --color-brand-dark-hover: #f57575;
+    --color-brand-dark-subtle: #fcc5c5;
+
+    --color-zinc-50: #fafafa;
+    --color-zinc-100: #f5f5f5;
+    --color-zinc-200: #e5e5e5;
+    --color-zinc-300: #d4d4d4;
+    --color-zinc-400: #a3a3a3;
+    --color-zinc-500: #737373;
+    --color-zinc-600: #525252;
+    --color-zinc-700: #404040;
+    --color-zinc-800: #262626;
+    --color-zinc-900: #171717;
+    --color-zinc-950: #0a0a0a;
+
+    --color-accent: #9b0000;
+    --color-accent-content: #9b0000;
+    --color-accent-foreground: #ffffff;
+}
+
+@layer theme {
+    .dark {
+        --color-accent: #f89696;
+        --color-accent-content: #f89696;
+        --color-accent-foreground: #171717;
+    }
+}
+
+/* Global Sidebar Group Headings High-Contrast Accessibility */
+ui-sidebar .text-zinc-400,
+[data-flux-sidebar] .text-zinc-400,
+ui-sidebar [data-flux-navlist-group-heading],
+[data-flux-sidebar] [data-flux-navlist-group-heading] {
+    color: #525252 !important;
+    font-weight: 700 !important;
+}
+
+.dark ui-sidebar .text-zinc-400,
+.dark [data-flux-sidebar] .text-zinc-400,
+.dark ui-sidebar [data-flux-navlist-group-heading],
+.dark [data-flux-sidebar] [data-flux-navlist-group-heading] {
+    color: #e4e4e7 !important;
+    font-weight: 700 !important;
+}
+
+/* Global x-cloak safeguard */
+[x-cloak] {
+    display: none !important;
+}
+
+@layer base {
+
+    *,
+    ::after,
+    ::before,
+    ::backdrop,
+    ::file-selector-button {
+        border-color: var(--color-gray-200, currentColor);
+    }
+}
+
+[data-flux-field] {
+    @apply grid gap-2;
+}
+
+[data-flux-label] {
+    @apply  !mb-0 !leading-tight;
+}
+
+input:focus[data-flux-control],
+textarea:focus[data-flux-control],
+select:focus[data-flux-control] {
+    @apply outline-hidden ring-2 ring-[#9b0000] dark:ring-[#f89696] ring-offset-2 ring-offset-accent-foreground;
+}
+
+/* \[:where(&)\]:size-4 {
+    @apply size-4;
+} */
+
+@keyframes shake {
+    0%, 100% { transform: translateX(0); }
+    10%, 30%, 50%, 70%, 90% { transform: translateX(-6px); }
+    20%, 40%, 60%, 80% { transform: translateX(6px); }
+}
+
+[data-flux-toast-dialog][data-variant="danger"] {
+    animation: shake 0.5s cubic-bezier(.36,.07,.19,.97) both;
+}
+
+[data-flux-toast-dialog][data-variant="danger"] > div {
+    background-color: #fff1f2 !important;
+    border-color: #A30F34 !important;
+    color: #A30F34 !important;
+}
+
+[data-flux-toast-dialog][data-variant="danger"] div {
+    color: #A30F34 !important;
+}
+
+[data-flux-toast-dialog][data-variant="danger"] ui-close button {
+    color: #A30F34 !important;
+}
+
+.dark [data-flux-toast-dialog][data-variant="danger"] > div {
+    background-color: #450a0a !important;
+    border-color: #F89BB2 !important;
+    color: #F89BB2 !important;
+}
+
+.dark [data-flux-toast-dialog][data-variant="danger"] div {
+    color: #F89BB2 !important;
+}
+
+.dark [data-flux-toast-dialog][data-variant="danger"] ui-close button {
+    color: #F89BB2 !important;
+}
+
+/* ==========================================================================
+   Unified Call To Action (CTA) Button Tokens (Light & Dark Mode)
+   Light Mode: Background #9b0000, Hover #7a0000, Text #ffffff
+   Dark Mode:  Background #f89696, Hover #f57575, Text #171717
+   ========================================================================== */
+[data-flux-button][data-variant="primary"],
+button[data-variant="primary"],
+a[data-variant="primary"],
+.btn-cta,
+.login-btn-darkred {
+    background-color: #9b0000 !important;
+    color: #ffffff !important;
+    border-color: #9b0000 !important;
+}
+
+[data-flux-button][data-variant="primary"]:hover,
+button[data-variant="primary"]:hover,
+a[data-variant="primary"]:hover,
+.btn-cta:hover,
+.login-btn-darkred:hover {
+    background-color: #7a0000 !important;
+    color: #ffffff !important;
+    border-color: #7a0000 !important;
+}
+
+[data-flux-button][data-variant="primary"] span,
+[data-flux-button][data-variant="primary"] svg,
+[data-flux-button][data-variant="primary"] [data-flux-icon] {
+    color: #ffffff !important;
+}
+
+.dark [data-flux-button][data-variant="primary"],
+.dark button[data-variant="primary"],
+.dark a[data-variant="primary"],
+.dark .btn-cta,
+.dark .login-btn-darkred {
+    background-color: #f89696 !important;
+    color: #171717 !important;
+    border-color: #f89696 !important;
+}
+
+.dark [data-flux-button][data-variant="primary"]:hover,
+.dark button[data-variant="primary"]:hover,
+.dark a[data-variant="primary"]:hover,
+.dark .btn-cta:hover,
+.dark .login-btn-darkred:hover {
+    background-color: #f57575 !important;
+    color: #171717 !important;
+    border-color: #f57575 !important;
+}
+
+.dark [data-flux-button][data-variant="primary"] span,
+.dark [data-flux-button][data-variant="primary"] svg,
+.dark [data-flux-button][data-variant="primary"] [data-flux-icon] {
+    color: #171717 !important;
+}
+
+/* Premium CSS Shimmer Sweep Animation (Hardware-Accelerated) */
+@keyframes shimmer-sweep {
+    0% {
+        transform: translateX(-100%);
+    }
+    100% {
+        transform: translateX(100%);
+    }
+}
+
+.shimmer {
+    position: relative;
+    overflow: hidden;
+    will-change: transform;
+}
+
+.shimmer::after {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    transform: translateX(-100%) translateZ(0);
+    will-change: transform;
+    background-image: linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0) 0%,
+        rgba(255, 255, 255, 0.18) 30%,
+        rgba(255, 255, 255, 0.35) 50%,
+        rgba(255, 255, 255, 0.18) 70%,
+        rgba(255, 255, 255, 0) 100%
+    );
+    content: '';
+    animation: shimmer-sweep 1.8s infinite ease-in-out;
+}
+
+.dark .shimmer::after {
+    background-image: linear-gradient(
+        90deg,
+        rgba(255, 255, 255, 0) 0%,
+        rgba(255, 255, 255, 0.04) 30%,
+        rgba(255, 255, 255, 0.14) 50%,
+        rgba(255, 255, 255, 0.04) 70%,
+        rgba(255, 255, 255, 0) 100%
+    );
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .shimmer::after {
+        animation: none !important;
+        display: none !important;
+    }
+    .shimmer {
+        animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+    }
+}
+
+/* Subtle & Sleek Custom Scrollbar */
+::-webkit-scrollbar {
+    width: 5px;
+    height: 5px;
+}
+
+::-webkit-scrollbar-track {
+    background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+    background: rgba(161, 161, 170, 0.35);
+    border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: rgba(161, 161, 170, 0.6);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+    background: rgba(113, 113, 122, 0.35);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+    background: rgba(113, 113, 122, 0.6);
+}
+
+* {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(161, 161, 170, 0.35) transparent;
+}
+
+.dark * {
+    scrollbar-color: rgba(113, 113, 122, 0.35) transparent;
+}
+
+/* ==========================================================================
+   Print & PDF Export Media Rules
+   Hides navigation, header, sidebar, footer, and resets layout for paper printing
+   ========================================================================== */
+@media print {
+    header,
+    nav,
+    footer,
+    [data-flux-header],
+    [data-flux-sidebar],
+    [data-flux-sidebar-toggle],
+    [data-flux-toast-dialog],
+    ui-toast,
+    .print\:hidden {
+        display: none !important;
+    }
+
+    html, body {
+        background-color: #ffffff !important;
+        color: #000000 !important;
+        min-height: 100% !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+
+    body > div {
+        display: block !important;
+        min-height: auto !important;
+    }
+}
+
