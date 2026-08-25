@@ -1,0 +1,1202 @@
+<?php
+
+use App\Models\Department;
+use App\Models\Employee;
+use App\Models\Evaluation;
+use App\Models\Semester;
+use App\Models\Student;
+use App\Models\User;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
+use Livewire\Attributes\Layout;
+use Livewire\Volt\Component;
+use Spatie\Activitylog\Models\Activity;
+
+new #[Layout('components.layouts.app')] class extends Component
+{
+    protected ?array $cachedData = null;
+
+    public function placeholder()
+    {
+        return view('livewire.placeholders.admin-dashboard-skeleton');
+    }
+
+    public function with(): array
+    {
+        if ($this->cachedData !== null) {
+            return $this->cachedData;
+        }
+
+        // 1. Fetch Active Semester & Year
+        $activeSem = Semester::getActive();
+        $activeYear = $activeSem ? $activeSem->academicYear : null;
+        $activeSemId = $activeSem ? $activeSem->id : null;
+
+        // 2. Core Entity Counts
+        $employeeCount = Employee::count();
+        $studentCount = Student::where('status', 'regular')->count();
+        $userCount = User::count();
+
+        // 3. Expected & Submitted evaluations progress
+        $expectedCount = 0;
+        $submittedCount = 0;
+        $progressPercent = 0;
+
+        if ($activeSemId) {
+            // Expected Student Upward evaluations (enrollments in active semester classes)
+            $studentExpected = DB::table('class_student')
+                ->join('classes', 'classes.id', '=', 'class_student.class_id')
+                ->where('classes.semester_id', $activeSemId)
+                ->count();
+
+            // Expected Faculty Self evaluations (1 per active employee)
+            $employeeSelfExpected = Employee::where('status', 'active')->count();
+
+            // Expected Faculty Peer evaluations (calculated via SQL aggregate)
+            $peerFacultyCounts = DB::table('employees')
+                ->where('role', 'faculty')
+                ->where('status', 'active')
+                ->whereNotNull('department_id')
+                ->selectRaw('department_id, count(*) as total')
+                ->groupBy('department_id')
+                ->having('total', '>', 1)
+                ->pluck('total');
+
+            $peerExpected = 0;
+            foreach ($peerFacultyCounts as $c) {
+                $peerExpected += $c * ($c - 1);
+            }
+
+            // Total expected evaluations across all evaluation types
+            $expectedCount = $studentExpected + $employeeSelfExpected + $peerExpected;
+
+            // Total actual submitted evaluations in active semester
+            $submittedCount = Evaluation::where('semester_id', $activeSemId)->count();
+
+            if ($expectedCount > 0) {
+                $progressPercent = min(100.0, round(($submittedCount / $expectedCount) * 100, 1));
+            }
+        }
+
+        // 4. AI Sentiment Statistics
+        $sentimentStats = [
+            'positive' => 0,
+            'neutral' => 0,
+            'negative' => 0,
+            'average' => 0.0,
+            'total' => 0,
+        ];
+
+        if ($activeSemId) {
+            $sentimentRow = DB::table('evaluation_sentiments')
+                ->join('evaluations', 'evaluations.id', '=', 'evaluation_sentiments.evaluation_id')
+                ->where('evaluations.semester_id', $activeSemId)
+                ->selectRaw("
+                    count(*) as total,
+                    sum(case when vader_label = 'positive' then 1 else 0 end) as positive,
+                    sum(case when vader_label = 'neutral' then 1 else 0 end) as neutral,
+                    sum(case when vader_label = 'negative' then 1 else 0 end) as negative,
+                    avg(vader_score) as avg_score
+                ")
+                ->first();
+
+            if ($sentimentRow && $sentimentRow->total > 0) {
+                $sentimentStats['total'] = (int) $sentimentRow->total;
+                $sentimentStats['positive'] = (int) $sentimentRow->positive;
+                $sentimentStats['neutral'] = (int) $sentimentRow->neutral;
+                $sentimentStats['negative'] = (int) $sentimentRow->negative;
+                $sentimentStats['average'] = round((float) $sentimentRow->avg_score, 2);
+            }
+        }
+
+        // 5. Active Schedule details
+        $scheduleStatus = 'closed';
+        $scheduleMessage = 'No active schedule window configured.';
+
+        if ($activeSem) {
+            if ($activeSem->is_evaluation_open) {
+                $starts = $activeSem->evaluation_starts_at;
+                $ends = $activeSem->evaluation_ends_at;
+
+                if ($starts && $ends) {
+                    $now = Carbon::now('Asia/Manila');
+                    if ($now->lt($starts)) {
+                        $scheduleStatus = 'scheduled';
+                        $scheduleMessage = 'Opens '.$starts->diffForHumans($now);
+                    } elseif ($now->gt($ends)) {
+                        $scheduleStatus = 'expired';
+                        $scheduleMessage = 'Expired '.$ends->diffForHumans($now);
+                    } else {
+                        $scheduleStatus = 'active';
+                        $scheduleMessage = 'Closes '.$ends->diffForHumans($now);
+                    }
+                } else {
+                    $scheduleStatus = 'active';
+                    $scheduleMessage = 'Manually opened (No scheduled dates set).';
+                }
+            } else {
+                $scheduleStatus = 'locked';
+                $scheduleMessage = 'Evaluation is currently locked/closed.';
+            }
+        }
+
+        // 6. Department Stats
+        $departmentStats = [];
+        if ($activeSemId) {
+            $departments = Department::where('type', 'academic')->orWhereNull('type')->orderBy('name')->get();
+
+            $expectedMap = DB::table('class_student')
+                ->join('students', 'students.id', '=', 'class_student.student_id')
+                ->join('programs', 'programs.id', '=', 'students.program_id')
+                ->join('classes', 'classes.id', '=', 'class_student.class_id')
+                ->where('classes.semester_id', $activeSemId)
+                ->selectRaw('programs.department_id, count(*) as total')
+                ->groupBy('programs.department_id')
+                ->pluck('total', 'department_id');
+
+            $submittedMap = DB::table('evaluations')
+                ->join('users', 'users.id', '=', 'evaluations.evaluator_id')
+                ->join('students', 'students.id', '=', 'users.student_id')
+                ->join('programs', 'programs.id', '=', 'students.program_id')
+                ->where('evaluations.semester_id', $activeSemId)
+                ->where('evaluations.evaluation_type', 'upward_student')
+                ->selectRaw('programs.department_id, count(*) as total')
+                ->groupBy('programs.department_id')
+                ->pluck('total', 'department_id');
+
+            foreach ($departments as $dept) {
+                $deptExpected = (int) ($expectedMap[$dept->id] ?? 0);
+                $deptSubmitted = (int) ($submittedMap[$dept->id] ?? 0);
+                $rate = $deptExpected > 0 ? round(($deptSubmitted / $deptExpected) * 100, 1) : 0;
+                $pending = max(0, $deptExpected - $deptSubmitted);
+                $status = $rate >= 80 ? 'Complete' : ($rate >= 50 ? 'On Track' : ($deptExpected > 0 ? 'Needs Attention' : 'No Expected'));
+                $statusVariant = $rate >= 80 ? 'success' : ($rate >= 50 ? 'info' : ($deptExpected > 0 ? 'danger' : 'neutral'));
+                $barColor = $rate >= 80 ? 'bg-emerald-600 dark:bg-emerald-500' : ($rate >= 50 ? 'bg-amber-500 dark:bg-amber-400' : 'bg-rose-600 dark:bg-rose-500');
+
+                $departmentStats[] = [
+                    'code' => $dept->code,
+                    'name' => $dept->name,
+                    'expected' => $deptExpected,
+                    'submitted' => $deptSubmitted,
+                    'pending' => $pending,
+                    'rate' => $rate,
+                    'status' => $status,
+                    'status_variant' => $statusVariant,
+                    'bar_color' => $barColor,
+                ];
+            }
+        }
+
+        // 7. Recent Submissions Anonymized Log
+        $recentSubmissions = [];
+        if ($activeSemId) {
+            $evals = Evaluation::where('semester_id', $activeSemId)
+                ->with(['evaluator.employee', 'evaluator.student', 'evaluatee.employee.department', 'evaluatee.student.program.department', 'class.subject'])
+                ->latest()
+                ->take(20)
+                ->get();
+
+            foreach ($evals as $eval) {
+                // Determine evaluator role title
+                $evaluatorRole = 'User';
+                if ($eval->evaluator?->student) {
+                    $evaluatorRole = 'Student';
+                } elseif ($eval->evaluator?->employee) {
+                    $role = strtolower($eval->evaluator->employee->role);
+                    $evaluatorRole = match ($role) {
+                        'dean' => 'Dean',
+                        'program head', 'program_head' => 'Program Head',
+                        'department head', 'department_head' => 'Department Head',
+                        'faculty' => 'Professor',
+                        'staff' => 'Staff',
+                        default => 'Employee'
+                    };
+                }
+
+                // Determine evaluatee role title
+                $evaluateeRole = 'User';
+                if ($eval->evaluatee?->student) {
+                    $evaluateeRole = 'Student';
+                } elseif ($eval->evaluatee?->employee) {
+                    $role = strtolower($eval->evaluatee->employee->role);
+                    $evaluateeRole = match ($role) {
+                        'dean' => 'Dean',
+                        'program head', 'program_head' => 'Program Head',
+                        'department head', 'department_head' => 'Department Head',
+                        'faculty' => 'Professor',
+                        'staff' => 'Staff',
+                        default => 'Employee'
+                    };
+                }
+
+                $type = $eval->evaluation_type;
+
+                // Anonymized label & description rules
+                if ($type === 'self' || $eval->evaluator_id === $eval->evaluatee_id) {
+                    $label = 'Self Evaluation';
+                    $description = "{$evaluatorRole} evaluates Self";
+                } elseif ($evaluatorRole === 'Student') {
+                    $label = 'Student Evaluation';
+                    $description = 'Student evaluates Professor';
+                } elseif ($evaluatorRole === 'Dean') {
+                    $label = 'Dean Evaluation';
+                    $description = "Dean evaluates {$evaluateeRole}";
+                } elseif ($evaluatorRole === 'Program Head' && in_array($evaluateeRole, ['Professor', 'Faculty'])) {
+                    $label = 'Program Head Evaluation';
+                    $description = 'Program Head evaluates Professor';
+                } elseif ($evaluatorRole === 'Department Head') {
+                    $label = 'Department Head Evaluation';
+                    $description = "Department Head evaluates {$evaluateeRole}";
+                } elseif ($evaluatorRole === 'Professor' && $evaluateeRole === 'Professor') {
+                    $label = 'Peer Evaluation';
+                    $description = 'Professor evaluates Professor';
+                } elseif ($evaluatorRole === 'Staff' && $evaluateeRole === 'Staff') {
+                    $label = 'Peer Evaluation';
+                    $description = 'Staff evaluates Staff';
+                } elseif ($type === 'upward_employee' || ($evaluatorRole === 'Program Head' && $evaluateeRole === 'Dean') || ($evaluatorRole === 'Professor' && $evaluateeRole === 'Program Head') || ($evaluatorRole === 'Staff' && in_array($evaluateeRole, ['Dean', 'Program Head', 'Department Head']))) {
+                    $label = 'Supervisor Evaluation';
+                    $description = "{$evaluatorRole} evaluates {$evaluateeRole}";
+                } elseif ($evaluateeRole === 'Staff') {
+                    $label = 'Staff Evaluation';
+                    $description = "{$evaluatorRole} evaluates Staff";
+                } else {
+                    $label = match ($type) {
+                        'upward_student' => 'Student Evaluation',
+                        'peer' => 'Peer Evaluation',
+                        'dean' => 'Dean Evaluation',
+                        'downward' => 'Supervisor Evaluation',
+                        'upward_employee' => 'Supervisor Evaluation',
+                        default => 'Evaluation'
+                    };
+                    $description = "{$evaluatorRole} evaluates {$evaluateeRole}";
+                }
+
+                $subjectCode = $eval->class?->subject?->code;
+                $sectionName = $eval->class?->section;
+                $subjectDisplay = $subjectCode ? ($sectionName ? "Course: {$subjectCode} ({$sectionName})" : "Course: {$subjectCode}") : match ($type) {
+                    'self' => 'Self Appraisal',
+                    'peer' => 'Peer Review',
+                    'downward' => 'Supervisor Review',
+                    'upward_employee' => 'Supervisor Review',
+                    'upward_student' => 'Class Evaluation',
+                    default => 'Institutional Review'
+                };
+
+                $evaluateeName = $eval->evaluatee?->name ?? 'Faculty Member';
+                $evaluateeDept = $eval->evaluatee?->employee?->department?->code ?? $eval->evaluatee?->student?->program?->department?->code ?? '';
+
+                $categoryBadge = match ($label) {
+                    'Student Evaluation' => 'bg-blue-50 text-blue-700 dark:bg-blue-950/40 dark:text-blue-400 border border-blue-200 dark:border-blue-800',
+                    'Peer Evaluation' => 'bg-purple-50 text-purple-700 dark:bg-purple-950/40 dark:text-purple-400 border border-purple-200 dark:border-purple-800',
+                    'Self Evaluation' => 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700',
+                    'Supervisor Evaluation', 'Dean Evaluation', 'Program Head Evaluation', 'Department Head Evaluation' => 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800',
+                    default => 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700'
+                };
+
+                $recentSubmissions[] = [
+                    'label' => $label,
+                    'description' => $description,
+                    'subject' => $subjectDisplay,
+                    'evaluatee_name' => $evaluateeName,
+                    'evaluatee_dept' => $evaluateeDept,
+                    'category_badge' => $categoryBadge,
+                    'time' => $eval->created_at->diffForHumans(),
+                    'date_formatted' => $eval->created_at->format('M d, Y'),
+                    'time_formatted' => $eval->created_at->format('h:i A'),
+                    'full_time' => $eval->created_at->format('M d, Y h:i A'),
+                ];
+            }
+        }
+
+        // Determine static styling classes for sentiment
+        $avg = $sentimentStats['average'];
+        if ($avg > 0.05) {
+            $sentimentTextClass = 'text-emerald-600 dark:text-emerald-400';
+            $sentimentBadgeVariant = 'success';
+            $sentimentLabel = 'Positive';
+        } elseif ($avg < -0.05) {
+            $sentimentTextClass = 'text-rose-600 dark:text-rose-400';
+            $sentimentBadgeVariant = 'danger';
+            $sentimentLabel = 'Negative';
+        } else {
+            $sentimentTextClass = 'text-zinc-600 dark:text-zinc-400';
+            $sentimentBadgeVariant = 'neutral';
+            $sentimentLabel = 'Neutral';
+        }
+
+        // 8. Analytics Visual Distribution & Department Averages
+        $ratingsDist = [5 => 0, 4 => 0, 3 => 0, 2 => 0, 1 => 0];
+        $totalRatingsCount = 0;
+        $deptScores = [];
+
+        if ($activeSemId) {
+            $answers = DB::table('evaluation_answers')
+                ->join('evaluations', 'evaluations.id', '=', 'evaluation_answers.evaluation_id')
+                ->where('evaluations.semester_id', $activeSemId)
+                ->selectRaw('evaluation_answers.rating, count(*) as total')
+                ->groupBy('evaluation_answers.rating')
+                ->pluck('total', 'rating');
+
+            foreach ($ratingsDist as $rating => $val) {
+                $ratingsDist[$rating] = (int) ($answers[$rating] ?? 0);
+            }
+            $totalRatingsCount = array_sum($ratingsDist);
+
+            $depts = Department::where('type', 'academic')->orWhereNull('type')->orderBy('name')->get();
+
+            $deptAveragesMap = DB::table('evaluations')
+                ->join('users', 'users.id', '=', 'evaluations.evaluatee_id')
+                ->join('employees', 'employees.id', '=', 'users.employee_id')
+                ->where('evaluations.semester_id', $activeSemId)
+                ->whereNotNull('employees.department_id')
+                ->selectRaw('employees.department_id, count(*) as total_count, avg(evaluations.rating_average) as avg_rating')
+                ->groupBy('employees.department_id')
+                ->get()
+                ->keyBy('department_id');
+
+            foreach ($depts as $dept) {
+                $data = $deptAveragesMap->get($dept->id);
+                $dCount = (int) ($data?->total_count ?? 0);
+                $dAvg = $dCount > 0 ? round((float) $data->avg_rating, 2) : 0.00;
+
+                $deptScores[] = [
+                    'name' => $dept->name,
+                    'code' => $dept->code,
+                    'average' => $dAvg,
+                    'count' => $dCount,
+                ];
+            }
+        }
+
+        // 9. Admin Audit Log Activities
+        $auditLogs = [];
+        $activities = Activity::with(['causer.roles', 'causer.employee'])
+            ->where(function ($q) {
+                $q->whereHasMorph('causer', [User::class], function ($sub) {
+                    $sub->whereHas('roles', fn ($r) => $r->where('name', 'admin'))
+                        ->orWhereHas('employee', fn ($e) => $e->where('role', 'admin'));
+                })->orWhereNull('causer_id');
+            })
+            ->latest()
+            ->take(30)
+            ->get();
+
+        foreach ($activities as $act) {
+            $event = strtolower($act->event ?? $act->description ?? 'action');
+            $subjectClass = class_basename($act->subject_type ?? '');
+            $props = $act->properties ?? [];
+            $attributes = $props['attributes'] ?? [];
+            $old = $props['old'] ?? [];
+
+            // Ignore activity entries that only touched internal timestamps
+            $ignoredKeys = ['notifications_last_viewed_at', 'dismissed_notifications', 'password_changed_at', 'remember_token', 'updated_at', 'created_at'];
+            $meaningfulAttrKeys = array_diff(array_keys($attributes), $ignoredKeys);
+
+            if ($event === 'updated' && empty($meaningfulAttrKeys) && in_array($act->description, ['updated', 'created', 'deleted', null])) {
+                continue;
+            }
+
+            // Check if this is a custom logged system message
+            if ($act->description && ! in_array($act->description, ['created', 'updated', 'deleted', 'custom'])) {
+                $eventTitle = 'System Operation';
+                $eventLabel = 'OPERATION';
+                $detailStr = $act->description;
+                $badgeClass = 'bg-purple-50 text-purple-700 dark:bg-purple-950/40 dark:text-purple-400 border border-purple-200 dark:border-purple-800';
+            } else {
+                $subjectLabel = match ($subjectClass) {
+                    'User' => 'User Account',
+                    'Employee' => 'Employee Record',
+                    'Student' => 'Student Record',
+                    'Department' => 'Department',
+                    'Program' => 'Academic Program',
+                    'AcademicClass' => 'Class Section',
+                    'Subject' => 'Subject',
+                    'EvaluationQuestion' => 'Evaluation Question',
+                    'EvaluationCriterion' => 'Evaluation Criterion',
+                    'Evaluation' => 'Evaluation Record',
+                    'Semester' => 'Evaluation Period & Schedule',
+                    'AcademicYear' => 'Academic Year',
+                    default => $subjectClass ?: 'System Record',
+                };
+
+                $eventLabel = strtoupper($event);
+                $eventTitle = match ($event) {
+                    'created' => "Created {$subjectLabel}",
+                    'updated' => "Updated {$subjectLabel}",
+                    'deleted' => "Deleted {$subjectLabel}",
+                    default => ucfirst($event)." {$subjectLabel}",
+                };
+
+                $badgeClass = match ($event) {
+                    'created' => 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800',
+                    'updated' => 'bg-sky-50 text-sky-700 dark:bg-sky-950/40 dark:text-sky-400 border border-sky-200 dark:border-sky-800',
+                    'deleted' => 'bg-rose-50 text-rose-700 dark:bg-rose-950/40 dark:text-rose-400 border border-rose-200 dark:border-rose-800',
+                    default => 'bg-zinc-100 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700',
+                };
+
+                if ($subjectClass === 'User') {
+                    $name = $attributes['name'] ?? $old['name'] ?? $act->subject?->name ?? 'User';
+                    $email = $attributes['email'] ?? $old['email'] ?? $act->subject?->email ?? '';
+                    if ($event === 'created') {
+                        $detailStr = "Created user account for {$name}".($email ? " ({$email})" : '');
+                    } elseif ($event === 'deleted') {
+                        $detailStr = "Deleted user account for {$name}".($email ? " ({$email})" : '');
+                    } elseif (isset($attributes['is_active'])) {
+                        $statusText = $attributes['is_active'] ? 'Enabled' : 'Disabled';
+                        $detailStr = "{$statusText} login access for {$name}";
+                    } elseif (isset($attributes['show_ai_pipeline'])) {
+                        $vis = $attributes['show_ai_pipeline'] ? 'visible' : 'hidden';
+                        $detailStr = "Toggled AI Pipeline sidebar navigation to {$vis}";
+                    } else {
+                        $detailStr = "Updated profile for {$name}".($email ? " ({$email})" : '');
+                    }
+                } elseif ($subjectClass === 'Employee') {
+                    $empNum = $attributes['employee_number'] ?? $old['employee_number'] ?? $act->subject?->employee_number ?? '';
+                    $name = trim(($attributes['first_name'] ?? $old['first_name'] ?? '').' '.($attributes['last_name'] ?? $old['last_name'] ?? '')) ?: ($act->subject?->full_name ?? 'Employee');
+                    $role = ucfirst($attributes['role'] ?? $old['role'] ?? $act->subject?->role ?? 'Staff');
+                    if ($event === 'created') {
+                        $detailStr = "Registered new {$role}: {$name}".($empNum ? " (ID: {$empNum})" : '');
+                    } elseif ($event === 'deleted') {
+                        $detailStr = "Deleted {$role} record for {$name}".($empNum ? " (ID: {$empNum})" : '');
+                    } else {
+                        $detailStr = "Updated {$role} details for {$name}".($empNum ? " (ID: {$empNum})" : '');
+                    }
+                } elseif ($subjectClass === 'Student') {
+                    $studNum = $attributes['student_number'] ?? $old['student_number'] ?? $act->subject?->student_number ?? '';
+                    $name = trim(($attributes['first_name'] ?? $old['first_name'] ?? '').' '.($attributes['last_name'] ?? $old['last_name'] ?? '')) ?: ($act->subject?->full_name ?? 'Student');
+                    if ($event === 'created') {
+                        $detailStr = "Enrolled new student: {$name}".($studNum ? " (SN: {$studNum})" : '');
+                    } elseif ($event === 'deleted') {
+                        $detailStr = "Deleted student record for {$name}".($studNum ? " (SN: {$studNum})" : '');
+                    } else {
+                        $detailStr = "Updated student profile for {$name}".($studNum ? " (SN: {$studNum})" : '');
+                    }
+                } elseif ($subjectClass === 'Department') {
+                    $name = $attributes['name'] ?? $old['name'] ?? $act->subject?->name ?? 'Department';
+                    $code = $attributes['code'] ?? $old['code'] ?? $act->subject?->code ?? '';
+                    $detailStr = ($event === 'created' ? 'Added new department: ' : ($event === 'deleted' ? 'Deleted department: ' : 'Updated department: '))."{$name}".($code ? " ({$code})" : '');
+                } elseif ($subjectClass === 'Program') {
+                    $name = $attributes['name'] ?? $old['name'] ?? $act->subject?->name ?? 'Academic Program';
+                    $code = $attributes['code'] ?? $old['code'] ?? $act->subject?->code ?? '';
+                    $detailStr = ($event === 'created' ? 'Added new academic program: ' : ($event === 'deleted' ? 'Deleted program: ' : 'Updated program: '))."{$name}".($code ? " ({$code})" : '');
+                } elseif ($subjectClass === 'AcademicClass') {
+                    $section = $attributes['section'] ?? $old['section'] ?? $act->subject?->section ?? 'Section';
+                    $detailStr = ($event === 'created' ? 'Created class section: ' : ($event === 'deleted' ? 'Deleted class section: ' : 'Updated class section: '))."{$section}";
+                } elseif ($subjectClass === 'Subject') {
+                    $code = $attributes['code'] ?? $old['code'] ?? $act->subject?->code ?? '';
+                    $title = $attributes['title'] ?? $old['title'] ?? $act->subject?->title ?? 'Subject';
+                    $detailStr = ($event === 'created' ? 'Added new subject: ' : ($event === 'deleted' ? 'Deleted subject: ' : 'Updated subject: '))."{$code} - {$title}";
+                } elseif ($subjectClass === 'EvaluationQuestion') {
+                    $qText = $attributes['question_text'] ?? $old['question_text'] ?? $act->subject?->question_text ?? '';
+                    $snippet = $qText ? '"'.Str::limit($qText, 45).'"' : 'Evaluation question';
+                    $detailStr = ($event === 'created' ? 'Added question: ' : ($event === 'deleted' ? 'Deleted question: ' : 'Modified question: ')).$snippet;
+                } elseif ($subjectClass === 'EvaluationCriterion') {
+                    $cName = $attributes['name'] ?? $old['name'] ?? $act->subject?->name ?? 'Criterion';
+                    $detailStr = ($event === 'created' ? 'Created evaluation criterion: ' : ($event === 'deleted' ? 'Deleted criterion: ' : 'Updated criterion: '))."{$cName}";
+                } elseif ($subjectClass === 'Semester') {
+                    $name = $attributes['name'] ?? $old['name'] ?? $act->subject?->name ?? 'Semester';
+                    if (isset($attributes['is_evaluation_open'])) {
+                        $state = $attributes['is_evaluation_open'] ? 'Opened' : 'Closed';
+                        $detailStr = "{$state} active evaluation window for {$name}";
+                    } elseif (isset($attributes['evaluation_starts_at']) || isset($attributes['evaluation_ends_at'])) {
+                        $detailStr = "Configured evaluation schedule dates for {$name}";
+                    } elseif (isset($attributes['student_weight']) || isset($attributes['overall_max_points'])) {
+                        $detailStr = "Updated evaluation criteria weights & max points for {$name}";
+                    } else {
+                        $detailStr = "Updated semester settings for {$name}";
+                    }
+                } elseif ($subjectClass === 'AcademicYear') {
+                    $name = $attributes['name'] ?? $old['name'] ?? $act->subject?->name ?? 'Academic Year';
+                    $detailStr = ($event === 'created' ? 'Created academic year: ' : ($event === 'deleted' ? 'Deleted academic year: ' : 'Updated academic year: '))."{$name}";
+                } else {
+                    $detailStr = "Administrative operation on {$subjectLabel}".($act->subject_id ? " (ID #{$act->subject_id})" : '');
+                }
+            }
+
+            $causerName = $act->causer?->name ?? 'System Administrator';
+            $causerRole = $act->causer?->employee?->role ? ucfirst($act->causer->employee->role) : ($act->causer ? 'Admin' : 'System');
+            $moduleName = $subjectLabel ?? 'System';
+
+            $auditLogs[] = [
+                'title' => $eventTitle,
+                'event' => $eventLabel,
+                'module' => $moduleName,
+                'description' => $detailStr,
+                'causer' => $causerName,
+                'causer_role' => $causerRole,
+                'badge_class' => $badgeClass,
+                'time' => $act->created_at ? $act->created_at->diffForHumans() : 'Recently',
+                'date_formatted' => $act->created_at ? $act->created_at->format('M d, Y') : '',
+                'time_formatted' => $act->created_at ? $act->created_at->format('h:i A') : '',
+                'full_time' => $act->created_at ? $act->created_at->format('M d, Y h:i:s A') : '',
+            ];
+        }
+
+        $pendingCount = max(0, $expectedCount - $submittedCount);
+
+        $this->cachedData = [
+            'activeSemester' => $activeSem,
+            'activeYear' => $activeYear,
+            'employeeCount' => $employeeCount,
+            'studentCount' => $studentCount,
+            'userCount' => $userCount,
+            'expectedCount' => $expectedCount,
+            'submittedCount' => $submittedCount,
+            'pendingCount' => $pendingCount,
+            'progressPercent' => $progressPercent,
+            'sentimentStats' => $sentimentStats,
+            'scheduleStatus' => $scheduleStatus,
+            'scheduleMessage' => $scheduleMessage,
+            'departmentStats' => $departmentStats,
+            'recentSubmissions' => $recentSubmissions,
+            'sentimentTextClass' => $sentimentTextClass,
+            'sentimentBadgeVariant' => $sentimentBadgeVariant,
+            'sentimentLabel' => $sentimentLabel,
+            'ratingsDist' => $ratingsDist,
+            'totalRatingsCount' => $totalRatingsCount,
+            'deptScores' => $deptScores,
+            'auditLogs' => $auditLogs,
+        ];
+
+        return $this->cachedData;
+    }
+}; ?>
+
+<div class="w-full flex flex-col gap-8">
+    <!-- Header Section -->
+    <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 w-full text-left">
+        <div class="flex flex-col items-start text-left">
+            <div class="flex items-center gap-3 flex-wrap">
+                <flux:heading size="xl" level="1" class="text-left">Admin Dashboard</flux:heading>
+
+            </div>
+        </div>
+    </div>
+
+    <!-- Top Row: Unified Single-Surface Metric Strip (Eliminating Card Overuse) -->
+    <div class="bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-zinc-200 dark:divide-zinc-800 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696]">
+        <!-- Metric 1: Total Employees -->
+        <div class="p-6 flex flex-col justify-between">
+            <div class="flex items-center justify-between">
+                <span class="text-xs text-zinc-600 dark:text-zinc-400 font-semibold uppercase tracking-wider">Total Employees</span>
+                <flux:icon name="users" class="size-5 text-[#9b0000] dark:text-[#f89696]" />
+            </div>
+            <span class="text-3xl font-bold text-zinc-900 dark:text-zinc-100 mt-2 block"><x-odometer :value="$employeeCount" /></span>
+        </div>
+
+        <!-- Metric 2: Total Students -->
+        <div class="p-6 flex flex-col justify-between">
+            <div class="flex items-center justify-between">
+                <span class="text-xs text-zinc-600 dark:text-zinc-400 font-semibold uppercase tracking-wider">Total Students</span>
+                <flux:icon name="academic-cap" class="size-5 text-[#9b0000] dark:text-[#f89696]" />
+            </div>
+            <span class="text-3xl font-bold text-zinc-900 dark:text-zinc-100 mt-2 block"><x-odometer :value="$studentCount" /></span>
+        </div>
+
+        <!-- Metric 3: Current Evaluation Progress -->
+        <div class="p-6 flex flex-col justify-between">
+            <div class="flex items-center justify-between">
+                <span class="text-xs text-zinc-600 dark:text-zinc-400 font-semibold uppercase tracking-wider">Evaluation Progress</span>
+                <flux:icon name="check-circle" class="size-5 text-[#9b0000] dark:text-[#f89696]" />
+            </div>
+            <div class="mt-2">
+                <span class="text-3xl font-bold text-zinc-900 dark:text-zinc-100 block"><x-odometer :value="$progressPercent" suffix="%" /></span>
+                <div class="w-full bg-zinc-200 dark:bg-zinc-700 rounded-full h-2 mt-2 overflow-hidden">
+                    <div class="h-2 rounded-full transition-all duration-500 bg-[#9b0000] dark:bg-[#f89696]" style="width: {{ max(0, min(100, (float)$progressPercent)) }}% !important;"></div>
+                </div>
+            </div>
+            <span class="text-xs text-zinc-500 dark:text-zinc-400 mt-1 block">
+                {{ $submittedCount }} of {{ $expectedCount }} submitted
+            </span>
+        </div>
+
+        <!-- Metric 4: Pending Submissions -->
+        <div class="p-6 flex flex-col justify-between">
+            <div class="flex items-center justify-between">
+                <span class="text-xs text-zinc-600 dark:text-zinc-400 font-semibold uppercase tracking-wider">Pending Submissions</span>
+                <flux:icon name="clock" class="size-5 text-[#9b0000] dark:text-[#f89696]" />
+            </div>
+            <span class="text-3xl font-bold text-zinc-900 dark:text-zinc-100 mt-2 block"><x-odometer :value="$pendingCount" /></span>
+        </div>
+    </div>
+
+    <!-- Middle Row: Evaluation Window Status & Overall Feedback Insights -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-8">
+        <!-- Panel 1: Evaluation Period Status -->
+        <div class="p-6 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs flex flex-col justify-between gap-6 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696]">
+            <div class="flex justify-between items-center border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                <div>
+                    <h2 class="text-base font-bold text-zinc-900 dark:text-zinc-100">
+                        Evaluation Period Status
+                    </h2>
+                </div>
+            </div>
+
+            @if($activeSemester)
+                <div class="space-y-4 flex-1 flex flex-col justify-between">
+                    <!-- Status Banner -->
+                    @if($scheduleStatus === 'active')
+                        <div class="bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-300 dark:border-emerald-800 p-4 rounded-xl flex items-center justify-between">
+                            <div class="flex items-center gap-3">
+                                <span class="size-3.5 rounded-full bg-emerald-500 animate-pulse flex-shrink-0"></span>
+                                <div>
+                                    <p class="text-sm font-bold text-emerald-900 dark:text-emerald-300">EVALUATION IS OPEN</p>
+                                    <p class="text-xs text-emerald-700 dark:text-emerald-400">Evaluators can submit evaluation forms right now.</p>
+                                </div>
+                            </div>
+                        </div>
+                    @else
+                        <div class="bg-amber-50 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 p-4 rounded-xl flex items-center justify-between">
+                            <div class="flex items-center gap-3">
+                                <span class="size-3.5 rounded-full bg-amber-500 flex-shrink-0"></span>
+                                <div>
+                                    <p class="text-sm font-bold text-amber-900 dark:text-amber-300">EVALUATION IS CLOSED</p>
+                                    <p class="text-xs text-amber-700 dark:text-amber-400">No evaluation forms can be submitted right now.</p>
+                                </div>
+                            </div>
+                        </div>
+                    @endif
+
+                    <div class="bg-zinc-50 dark:bg-zinc-800/40 p-4 rounded-xl border border-zinc-200 dark:border-zinc-700/60 space-y-3">
+                        <div class="flex items-center justify-between border-b border-zinc-200/80 dark:border-zinc-700/50 pb-2">
+                            <span class="text-xs font-bold text-zinc-600 dark:text-zinc-400 uppercase tracking-wider">
+                                Scheduled Window
+                            </span>
+                            <span class="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+                                {{ $scheduleMessage }}
+                            </span>
+                        </div>
+                        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                            <div>
+                                <span class="text-xs font-semibold text-zinc-600 dark:text-zinc-400 uppercase tracking-wider block">Opens</span>
+                                <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block mt-0.5">
+                                    {{ $activeSemester->evaluation_starts_at ? $activeSemester->evaluation_starts_at->format('M d, Y \a\t h:i A') : 'Not Set' }}
+                                </span>
+                            </div>
+                            <div>
+                                <span class="text-xs font-semibold text-zinc-600 dark:text-zinc-400 uppercase tracking-wider block">Closes</span>
+                                <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block mt-0.5">
+                                    {{ $activeSemester->evaluation_ends_at ? $activeSemester->evaluation_ends_at->format('M d, Y \a\t h:i A') : 'Not Set' }}
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="flex justify-end pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                        <flux:button href="/admin/evaluation-settings" variant="primary" size="sm" icon="cog">
+                            Edit Schedule
+                        </flux:button>
+                    </div>
+                </div>
+            @else
+                <div class="flex flex-col items-center justify-center text-center p-6 flex-1 gap-2">
+                    <flux:icon name="exclamation-circle" class="size-10 text-zinc-300 dark:text-zinc-600" />
+                    <p class="text-sm text-zinc-600 dark:text-zinc-400 font-medium">No active academic period configured.</p>
+                    <flux:button href="/admin/evaluation-settings" variant="primary" size="sm" class="mt-2">
+                        Configure Period
+                    </flux:button>
+                </div>
+            @endif
+        </div>
+
+        <!-- Panel 2: Overall Evaluation Feedback Overview -->
+        <div class="p-6 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs flex flex-col justify-between gap-6 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696]">
+            <div class="flex justify-between items-center border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                <div>
+                    <h2 class="text-base font-bold text-zinc-900 dark:text-zinc-100">
+                        Overall Evaluation Feedback
+                    </h2>
+                </div>
+            </div>
+
+            @if($sentimentStats['total'] > 0)
+                @php
+                    $posCount = $sentimentStats['positive'];
+                    $neuCount = $sentimentStats['neutral'];
+                    $negCount = $sentimentStats['negative'];
+                    $total = $sentimentStats['total'];
+
+                    $posPct = round(($posCount / $total) * 100, 1);
+                    $neuPct = round(($neuCount / $total) * 100, 1);
+                    $negPct = round(($negCount / $total) * 100, 1);
+                @endphp
+                <div class="space-y-4 flex-1 flex flex-col justify-between">
+                    <div class="bg-zinc-50 dark:bg-zinc-800/40 p-4 rounded-xl border border-zinc-200 dark:border-zinc-700/60 flex items-center justify-between">
+                        <div>
+                            <p class="text-xs font-semibold text-zinc-600 dark:text-zinc-400 uppercase tracking-wider">Overall Sentiment</p>
+                            <p class="text-base font-extrabold text-zinc-900 dark:text-zinc-100 mt-0.5">
+                                @if($posPct >= 50)
+                                    Mostly Positive Feedback ({{ $posPct }}%)
+                                @elseif($negPct >= 40)
+                                    Needs Attention ({{ $negPct }}% Negative)
+                                @else
+                                    Balanced Feedback Across Evaluators
+                                @endif
+                            </p>
+                        </div>
+                        <span class="text-xs font-semibold text-zinc-700 dark:text-zinc-300 bg-white dark:bg-zinc-800 px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700">
+                            {{ $total }} total reviews
+                        </span>
+                    </div>
+
+                    <!-- 3 Stat Blocks -->
+                    <div class="grid grid-cols-3 gap-3">
+                        <div class="bg-[#dffbee] dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/50 p-3 rounded-xl text-center">
+                            <span class="text-xs font-bold text-[#035e44] dark:text-[#03dd9f] uppercase tracking-wider block">Positive</span>
+                            <span class="text-2xl font-black text-[#035e44] dark:text-[#03dd9f] block mt-1">{{ $posCount }}</span>
+                            <span class="text-xs text-[#035e44] dark:text-[#03dd9f] font-semibold">{{ $posPct }}%</span>
+                        </div>
+                        <div class="bg-[#fcf6e4] dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/50 p-3 rounded-xl text-center">
+                            <span class="text-xs font-bold text-[#843c06] dark:text-[#f7a15e] uppercase tracking-wider block">Neutral</span>
+                            <span class="text-2xl font-black text-[#843c06] dark:text-[#f7a15e] block mt-1">{{ $neuCount }}</span>
+                            <span class="text-xs text-[#843c06] dark:text-[#f7a15e] font-semibold">{{ $neuPct }}%</span>
+                        </div>
+                        <div class="bg-[#fff1f2] dark:bg-rose-950/20 border border-rose-200 dark:border-rose-800/50 p-3 rounded-xl text-center">
+                            <span class="text-xs font-bold text-[#a30f34] dark:text-[#f89bb2] uppercase tracking-wider block">Negative</span>
+                            <span class="text-2xl font-black text-[#a30f34] dark:text-[#f89bb2] block mt-1">{{ $negCount }}</span>
+                            <span class="text-xs text-[#a30f34] dark:text-[#f89bb2] font-semibold">{{ $negPct }}%</span>
+                        </div>
+                    </div>
+
+                    <div class="flex justify-end pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                        <flux:button href="/reports" variant="outline" size="sm" icon="chart-bar">
+                            View Reports
+                        </flux:button>
+                    </div>
+                </div>
+            @else
+                <div class="flex flex-col items-center justify-center text-center p-6 flex-1 gap-2">
+                    <flux:icon name="adjustments-horizontal" class="size-10 text-zinc-300 dark:text-zinc-600" />
+                    <p class="text-sm text-zinc-600 dark:text-zinc-400 font-medium">No evaluation feedback comments available yet.</p>
+                </div>
+            @endif
+        </div>
+    </div>
+
+    <!-- Analytics Charts Row: Ratings Distribution & Department Average Comparison -->
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-8" x-data="dashboardAnalyticsCharts({
+        ratingsData: [{{ (int)($ratingsDist[5] ?? 0) }}, {{ (int)($ratingsDist[4] ?? 0) }}, {{ (int)($ratingsDist[3] ?? 0) }}, {{ (int)($ratingsDist[2] ?? 0) }}, {{ (int)($ratingsDist[1] ?? 0) }}],
+        deptLabels: {{ json_encode(array_values(array_column($deptScores, 'code'))) }},
+        deptAverages: {{ json_encode(array_values(array_column($deptScores, 'average'))) }}
+    })">
+        <!-- Chart 1: Ratings Distribution -->
+        <div class="p-6 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs flex flex-col justify-between gap-4 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696]">
+            <div class="flex justify-between items-center border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                <div>
+                    <h2 class="text-base font-bold text-zinc-900 dark:text-zinc-100">
+                        Ratings Distribution Chart
+                    </h2>
+                </div>
+                <flux:badge variant="neutral" size="sm" class="font-bold">
+                    {{ $totalRatingsCount }} answer{{ $totalRatingsCount === 1 ? '' : 's' }}
+                </flux:badge>
+            </div>
+
+            @if($totalRatingsCount > 0)
+                <div class="h-64 w-full pt-2">
+                    <canvas x-ref="ratingsChart" class="w-full h-full"></canvas>
+                </div>
+            @else
+                <div class="flex flex-col items-center justify-center text-center p-8 flex-1 gap-2 h-64">
+                    <flux:icon name="chart-bar" class="size-8 text-zinc-300 dark:text-zinc-600" />
+                    <p class="text-xs text-zinc-600 dark:text-zinc-400">No question rating answers recorded for this period.</p>
+                </div>
+            @endif
+        </div>
+
+        <!-- Chart 2: Academic Department Average Ratings Comparison -->
+        <div class="p-6 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs flex flex-col justify-between gap-4 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696]">
+            <div class="flex justify-between items-center border-b border-zinc-200 dark:border-zinc-800 pb-3">
+                <div>
+                    <h2 class="text-base font-bold text-zinc-900 dark:text-zinc-100">
+                        Department Average Ratings Chart
+                    </h2>
+                </div>
+                <flux:badge variant="neutral" size="sm" class="font-bold">
+                    Scale: 5.00
+                </flux:badge>
+            </div>
+
+            @if(count($deptScores) > 0)
+                <div class="h-64 w-full pt-2">
+                    <canvas x-ref="deptChart" class="w-full h-full"></canvas>
+                </div>
+            @else
+                <div class="flex flex-col items-center justify-center text-center p-8 flex-1 gap-2 h-64">
+                    <flux:icon name="building-office" class="size-8 text-zinc-300 dark:text-zinc-600" />
+                    <p class="text-xs text-zinc-600 dark:text-zinc-400">No departments configured.</p>
+                </div>
+            @endif
+        </div>
+    </div>
+
+    <!-- Unified High-Density Activity & Completion Table (Tables Over Cards) -->
+    <div class="bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex flex-col overflow-hidden" x-data="{ activeTab: 'audit' }">
+        <!-- Tab Header Bar -->
+        <div class="px-6 pt-5 pb-3 border-b border-zinc-200 dark:border-zinc-800 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+            <div>
+                <h2 class="text-base font-bold text-zinc-900 dark:text-zinc-100">
+                    System Activity & Progress Logs
+                </h2>
+            </div>
+
+            <!-- Tab Switcher -->
+            <div class="flex items-center gap-1 overflow-x-auto max-w-full p-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-xs shrink-0">
+                <button type="button" @click="activeTab = 'audit'" :class="activeTab === 'audit' ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'" class="px-3 py-1.5 rounded-md font-semibold transition-colors shrink-0 whitespace-nowrap">
+                    Audit Log ({{ count($auditLogs) }})
+                </button>
+                <button type="button" @click="activeTab = 'submissions'" :class="activeTab === 'submissions' ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'" class="px-3 py-1.5 rounded-md font-semibold transition-colors shrink-0 whitespace-nowrap">
+                    Recent Submissions ({{ count($recentSubmissions) }})
+                </button>
+                <button type="button" @click="activeTab = 'departments'" :class="activeTab === 'departments' ? 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 shadow-xs' : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100'" class="px-3 py-1.5 rounded-md font-semibold transition-colors shrink-0 whitespace-nowrap">
+                    Department Progress ({{ count($departmentStats) }})
+                </button>
+            </div>
+        </div>
+
+        <!-- Tab 1: Audit Log Table -->
+        <div x-cloak x-show="activeTab === 'audit'" class="max-h-[380px] overflow-y-auto overflow-x-auto">
+            @if(count($auditLogs) > 0)
+                <table class="w-full text-left border-collapse text-xs min-w-[720px] lg:min-w-0 lg:table-fixed">
+                    <thead class="sticky top-0 z-10 bg-zinc-50 dark:bg-zinc-800 border-b border-zinc-200 dark:border-zinc-700 shadow-2xs">
+                        <tr class="text-zinc-500 dark:text-zinc-400 uppercase tracking-wider font-semibold">
+                            <th class="py-3.5 px-5 w-44 lg:w-[18%]">Timestamp</th>
+                            <th class="py-3.5 px-5 w-28 lg:w-[12%]">Event</th>
+                            <th class="py-3.5 px-5 w-36 lg:w-[18%]">Module</th>
+                            <th class="py-3.5 px-5 w-44 lg:w-[18%]">Actor</th>
+                            <th class="py-3.5 px-5 min-w-[220px] lg:w-[34%]">Operation & Description</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-zinc-100 dark:divide-zinc-800/60 bg-white dark:bg-zinc-900">
+                        @foreach($auditLogs as $log)
+                            <tr class="hover:bg-zinc-50/50 dark:hover:bg-zinc-800/30 transition-colors">
+                                <td class="py-3.5 px-5 whitespace-nowrap" title="{{ $log['full_time'] }}">
+                                    <div class="font-medium text-zinc-800 dark:text-zinc-200">{{ $log['date_formatted'] }}</div>
+                                    <div class="text-[11px] text-zinc-500 dark:text-zinc-400">{{ $log['time_formatted'] }} &bull; {{ $log['time'] }}</div>
+                                </td>
+                                <td class="py-3.5 px-5 whitespace-nowrap">
+                                    <span class="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider {{ $log['badge_class'] }}">
+                                        {{ $log['event'] }}
+                                    </span>
+                                </td>
+                                <td class="py-3.5 px-5 whitespace-nowrap">
+                                    <span class="inline-block max-w-full truncate px-2 py-0.5 rounded text-[11px] font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 border border-zinc-200 dark:border-zinc-700" title="{{ $log['module'] }}">
+                                        {{ $log['module'] }}
+                                    </span>
+                                </td>
+                                <td class="py-3.5 px-5 whitespace-nowrap">
+                                    <div class="font-bold text-zinc-900 dark:text-zinc-100 truncate" title="{{ $log['causer'] }}">{{ $log['causer'] }}</div>
+                                    <div class="text-[10px] uppercase font-semibold text-zinc-500 dark:text-zinc-400 tracking-wider truncate">{{ $log['causer_role'] }}</div>
+                                </td>
+                                <td class="py-3.5 px-5 text-zinc-700 dark:text-zinc-300">
+                                    <span class="font-bold text-zinc-900 dark:text-zinc-100">{{ $log['title'] }}:</span>
+                                    <span>{{ $log['description'] }}</span>
+                                </td>
+                            </tr>
+                        @endforeach
+                    </tbody>
+                </table>
+            @else
+                <div class="flex flex-col items-center justify-center text-center p-10 gap-2">
+                    <flux:icon name="clock" class="size-8 text-zinc-300 dark:text-zinc-600" />
+                    <p class="text-xs text-zinc-600 dark:text-zinc-400">No administrator activity logs recorded yet.</p>
+                </div>
+            @endif
+        </div>
+
+        <!-- Tab 2: Recent Submissions Table -->
+        <div x-cloak x-show="activeTab === 'submissions'" class="max-h-[380px] overflow-y-auto overflow-x-auto" style="display: none;">
+            @if(count($recentSubmissions) > 0)
+                <table class="w-full text-left border-collapse text-xs min-w-[720px] lg:min-w-0 lg:table-fixed">
+                    <thead class="sticky top-0 z-10 bg-zinc-50 dark:bg-zinc-800 border-b border-zinc-200 dark:border-zinc-700 shadow-2xs">
+                        <tr class="text-zinc-500 dark:text-zinc-400 uppercase tracking-wider font-semibold">
+                            <th class="py-3.5 px-5 w-44 lg:w-[18%]">Submitted</th>
+                            <th class="py-3.5 px-5 w-40 lg:w-[18%]">Evaluation Type</th>
+                            <th class="py-3.5 px-5 w-44 lg:w-[22%]">Subject / Scope</th>
+                            <th class="py-3.5 px-5 w-44 lg:w-[18%]">Target Faculty</th>
+                            <th class="py-3.5 px-5 min-w-[200px] lg:w-[24%]">Evaluation Flow</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-zinc-100 dark:divide-zinc-800/60 bg-white dark:bg-zinc-900">
+                        @foreach($recentSubmissions as $sub)
+                            <tr class="hover:bg-zinc-50/50 dark:hover:bg-zinc-800/30 transition-colors">
+                                <td class="py-3.5 px-5 whitespace-nowrap" title="{{ $sub['full_time'] }}">
+                                    <div class="font-medium text-zinc-800 dark:text-zinc-200">{{ $sub['date_formatted'] }}</div>
+                                    <div class="text-[11px] text-zinc-500 dark:text-zinc-400">{{ $sub['time_formatted'] }} &bull; {{ $sub['time'] }}</div>
+                                </td>
+                                <td class="py-3.5 px-5 whitespace-nowrap">
+                                    <span class="inline-flex items-center px-2.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider {{ $sub['category_badge'] }} truncate max-w-full">
+                                        {{ $sub['label'] }}
+                                    </span>
+                                </td>
+                                <td class="py-3.5 px-5 whitespace-nowrap font-medium">
+                                    <span class="inline-block max-w-full truncate px-2 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 font-semibold text-zinc-800 dark:text-zinc-200" title="{{ $sub['subject'] }}">
+                                        {{ $sub['subject'] }}
+                                    </span>
+                                </td>
+                                <td class="py-3.5 px-5 whitespace-nowrap">
+                                    <div class="font-bold text-zinc-900 dark:text-zinc-100 truncate" title="{{ $sub['evaluatee_name'] }}">{{ $sub['evaluatee_name'] }}</div>
+                                    @if($sub['evaluatee_dept'])
+                                        <div class="text-[10px] text-zinc-500 dark:text-zinc-400 font-semibold uppercase">{{ $sub['evaluatee_dept'] }}</div>
+                                    @endif
+                                </td>
+                                <td class="py-3.5 px-5 text-zinc-700 dark:text-zinc-300">
+                                    <div class="flex items-center justify-between gap-3">
+                                        <span class="truncate" title="{{ $sub['description'] }}">{{ $sub['description'] }}</span>
+                                        <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800 shrink-0">
+                                            <flux:icon name="check" class="size-3" /> Submitted
+                                        </span>
+                                    </div>
+                                </td>
+                            </tr>
+                        @endforeach
+                    </tbody>
+                </table>
+            @else
+                <div class="flex flex-col items-center justify-center text-center p-10 gap-2">
+                    <flux:icon name="inbox" class="size-8 text-zinc-300 dark:text-zinc-600" />
+                    <p class="text-xs text-zinc-600 dark:text-zinc-400">No submissions recorded for this active semester.</p>
+                </div>
+            @endif
+        </div>
+
+        <!-- Tab 3: Department Progress Table -->
+        <div x-cloak x-show="activeTab === 'departments'" class="max-h-[380px] overflow-y-auto overflow-x-auto" style="display: none;">
+            @if(count($departmentStats) > 0)
+                <table class="w-full text-left border-collapse text-xs min-w-[650px] lg:min-w-0 lg:table-fixed">
+                    <thead class="sticky top-0 z-10 bg-zinc-50 dark:bg-zinc-800 border-b border-zinc-200 dark:border-zinc-700 shadow-2xs">
+                        <tr class="text-zinc-500 dark:text-zinc-400 uppercase tracking-wider font-semibold">
+                            <th class="py-3.5 px-5 w-56 lg:w-[32%]">Department</th>
+                            <th class="py-3.5 px-5 w-32 lg:w-[16%] text-center">Submissions</th>
+                            <th class="py-3.5 px-5 w-32 lg:w-[16%] text-center">Remaining</th>
+                            <th class="py-3.5 px-5 w-48 lg:w-[24%]">Completion Rate</th>
+                            <th class="py-3.5 px-5 w-28 lg:w-[12%] text-right">Status</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-zinc-100 dark:divide-zinc-800/60 bg-white dark:bg-zinc-900">
+                        @foreach($departmentStats as $dept)
+                            <tr class="hover:bg-zinc-50/50 dark:hover:bg-zinc-800/30 transition-colors">
+                                <td class="py-3.5 px-5 whitespace-nowrap">
+                                    <div class="flex items-center gap-2">
+                                        <span class="px-2 py-0.5 rounded font-bold text-xs bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 shrink-0">
+                                            {{ $dept['code'] }}
+                                        </span>
+                                        <span class="font-medium text-zinc-800 dark:text-zinc-200 truncate" title="{{ $dept['name'] }}">
+                                            {{ $dept['name'] }}
+                                        </span>
+                                    </div>
+                                </td>
+                                <td class="py-3.5 px-5 text-center whitespace-nowrap">
+                                    <span class="font-bold text-zinc-900 dark:text-zinc-100">{{ $dept['submitted'] }}</span>
+                                    <span class="text-zinc-500 dark:text-zinc-400">/ {{ $dept['expected'] }}</span>
+                                </td>
+                                <td class="py-3.5 px-5 text-center whitespace-nowrap">
+                                    @if($dept['pending'] > 0)
+                                        <span class="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-400 border border-amber-200 dark:border-amber-800">
+                                            {{ $dept['pending'] }} pending
+                                        </span>
+                                    @else
+                                        <span class="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800">
+                                            Completed
+                                        </span>
+                                    @endif
+                                </td>
+                                <td class="py-3.5 px-5">
+                                    <div class="flex items-center gap-3">
+                                        <div class="flex-1 bg-zinc-100 dark:bg-zinc-800 rounded-full h-2 overflow-hidden">
+                                            <div class="h-2 rounded-full {{ $dept['bar_color'] }}" style="width: {{ min(100, $dept['rate']) }}%"></div>
+                                        </div>
+                                        <span class="text-xs font-bold text-zinc-900 dark:text-zinc-100 w-12 text-right shrink-0">
+                                            {{ $dept['rate'] }}%
+                                        </span>
+                                    </div>
+                                </td>
+                                <td class="py-3.5 px-5 text-right whitespace-nowrap">
+                                    <flux:badge size="sm" variant="{{ $dept['status_variant'] }}">{{ $dept['status'] }}</flux:badge>
+                                </td>
+                            </tr>
+                        @endforeach
+                    </tbody>
+                </table>
+            @else
+                <div class="flex flex-col items-center justify-center text-center p-10 gap-2">
+                    <flux:icon name="building-office" class="size-8 text-zinc-300 dark:text-zinc-600" />
+                    <p class="text-xs text-zinc-600 dark:text-zinc-400">No departments configured in the system.</p>
+                </div>
+            @endif
+        </div>
+    </div>
+
+    <!-- Quick System Actions (Structured into 3 Functional Groups) -->
+    <div class="flex flex-col gap-8 mt-2">
+        <div>
+            <flux:heading size="lg">Quick System Actions</flux:heading>
+            <p class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5">Direct shortcuts to evaluation monitoring, questionnaire configuration, and master user records.</p>
+        </div>
+
+        <!-- 1. Evaluation Monitoring & Reports -->
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2">
+                <span class="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-zinc-100">Evaluation Monitoring & Reports</span>
+                <flux:badge variant="neutral" size="sm">4 shortcuts</flux:badge>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <!-- 1. Track Submissions -->
+                <a href="/manage-evaluations" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="chart-pie" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Track Submissions</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">See who has submitted and send deadline reminders.</span>
+                    </div>
+                </a>
+
+                <!-- 2. View Results -->
+                <a href="/evaluation-results" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="clipboard-document-list" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">View Results</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">View raw scores, question ratings, and comments.</span>
+                    </div>
+                </a>
+
+                <!-- 3. Generate Reports -->
+                <a href="/reports" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="printer" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Generate Reports</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Export official 2-page scorecards and AI analysis to PDF.</span>
+                    </div>
+                </a>
+
+                <!-- 4. Compare Rankings -->
+                <a href="/rankings" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="trophy" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Compare Rankings</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Compare top-rated teachers and highest-ranked colleges.</span>
+                    </div>
+                </a>
+            </div>
+        </div>
+
+        <!-- 2. Schedules & Questionnaires -->
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2">
+                <span class="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-zinc-100">Schedules & Questionnaires</span>
+                <flux:badge variant="neutral" size="sm">4 shortcuts</flux:badge>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <!-- 5. Configure Settings -->
+                <a href="/admin/evaluation-settings" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="cog-6-tooth" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Configure Settings</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Open or close periods and set score weight percentages.</span>
+                    </div>
+                </a>
+
+                <!-- 6. Manage Questions -->
+                <a href="/admin/questions" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="document-text" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Manage Questions</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Add, edit, or reorder questions for all evaluation forms.</span>
+                    </div>
+                </a>
+
+                <!-- 7. Assign Classes -->
+                <a href="/admin/classes" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="queue-list" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Assign Classes</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Assign teachers to subjects and enroll students into sections.</span>
+                    </div>
+                </a>
+
+                <!-- 8. Manage Subjects -->
+                <a href="/admin/subjects" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="book-open" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Manage Subjects</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Add, edit, or import course subjects and unit credits.</span>
+                    </div>
+                </a>
+            </div>
+        </div>
+
+        <!-- 3. User Accounts & Organization -->
+        <div class="flex flex-col gap-3">
+            <div class="flex items-center justify-between border-b border-zinc-200 dark:border-zinc-800 pb-2">
+                <span class="text-xs font-bold uppercase tracking-wider text-zinc-900 dark:text-zinc-100">User Accounts & Organization</span>
+                <flux:badge variant="neutral" size="sm">4 shortcuts</flux:badge>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <!-- 9. Manage Students -->
+                <a href="/admin/students" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="academic-cap" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Manage Students</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Add, edit, import, or search student profiles and status.</span>
+                    </div>
+                </a>
+
+                <!-- 10. Manage Employees -->
+                <a href="/admin/employees" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="users" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Manage Employees</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Manage faculty, deans, department heads, and staff accounts.</span>
+                    </div>
+                </a>
+
+                <!-- 11. Manage Departments -->
+                <a href="/admin/departments" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="building-office-2" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Manage Departments</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Configure academic colleges, offices, and assign heads.</span>
+                    </div>
+                </a>
+
+                <!-- 12. Manage Programs -->
+                <a href="/admin/programs" wire:navigate class="p-4 bg-white dark:bg-zinc-900 rounded-xl border border-zinc-200 dark:border-zinc-800 shadow-xs hover:shadow-md hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50/50 dark:hover:bg-zinc-800/40 transition-all duration-150 border-l-[5px] border-l-[#9b0000] dark:border-l-[#f89696] flex items-start gap-3.5 group cursor-pointer text-left">
+                    <div class="p-2.5 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-xl text-[#9b0000] dark:text-[#f89696] shrink-0 group-hover:scale-105 transition-transform">
+                        <flux:icon name="academic-cap" class="size-5" />
+                    </div>
+                    <div class="min-w-0">
+                        <span class="text-sm font-bold text-zinc-900 dark:text-zinc-100 block truncate group-hover:text-[#9b0000] dark:group-hover:text-[#f89696] transition-colors">Manage Programs</span>
+                        <span class="text-xs text-zinc-600 dark:text-zinc-400 mt-0.5 block line-clamp-2">Setup degree courses (BSIT, BSA, etc.) and assign program heads.</span>
+                    </div>
+                </a>
+            </div>
+        </div>
+    </div>
+</div>
+
+
